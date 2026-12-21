@@ -4,45 +4,17 @@ For the following reasons this project is currently being rewritten from the gro
 - The project started development with 1 year of experience, leading to an unmaintainable mess
 - As a personal challenge to try out things
 
+## Current Rework Status
+- Implementing final set of features and cleaning up code pre-testing
+
 **If you wish to view the code of the current release version, refer to any tag lower than v1**
 
-## Current Progress
-### Initial Release V1
-- ❌ **Initial Startup**
-  - ✅ Dependency injection
-  - ✅ Logging
-  - ✅ Config Loading
-  - ✅ Displaying startup errors (Currently windows only)
-  - ✅ Loading splash screen
-  - ❌ Version checking & updating
-- ✅ **User Interface**
-  - ✅ Recreation of original Hoscy components
-  - ✅ Recreation of UI
-- ✅ **Features**
-  - ✅ OSC
-    - ✅ Sending
-    - ✅ Receiving
-    - ✅ Routing
-    - ✅ OscQuery
-  - ✅ Media
-    - ✅ Control
-    - ✅ Display
-  - ✅ Translation
-  - ✅ Textbox Control
-  - ✅ STT
-    - ✅ Voice Commands
-    - ✅ API Recognition
-    - ✅ Azure Recognition
-    - ✅ Vosk Recognition
-    - ✅ Whisper Recognition
-    - ✅ Windows Recognition (V1 & V2)\
-  - ✅ TTS
-    - ✅ Azure TTS
-    - ✅ Windows TTS
-### Future Updates
-- ❌ UI Themes
-- ✅ Updating Whisper
-- ✅ Improved TTS with Piper
+## Contributing
+**This project reflects my efforts to improve, learn, and create. Any code/PR/issue/etc created/co-authored/assisted by LLM/Gen-AI will be removed without response. If you disagree with this please seek out another project to use or contribute to. This is not a topic I will have debates over or make exceptions for. For the sake of accessibility this statements excludes accessibility tooling such as translators and speech transcriptors.**
+
+- **For all interaction with this project:** Please be kind and respectful.
+- **For bugs:** Please try your best to describe the problem you are encountering and how it happened / how one might reproduce it. There should be plenty of logs to provide additional information.
+- **For requests:** When asking for new features or changes to existing ones, a description of what the expected outcome is, what options would be appreciated and what the reasoning behind the request is woule be optimal.
 
 ## AppImage Build Instructions
 Locally building an AppImage can be done easiest by installing Nix and using the provided flake.
