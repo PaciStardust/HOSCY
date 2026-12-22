@@ -36,7 +36,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
 
     private readonly ConfigModel _config = new();
 
-    private const int TIMEOUT_WAIT_MS_2X = VrcTextboxOutputHandler.TIMEOUT_WAIT_MS * 2;
+    private const int TIMEOUT_WAIT_MS_2X = VrcTextboxOutputHandler.BOX_LOOP_TICK_RATE_MS * 2;
 
     protected override void OneTimeSetupExtra()
     {
@@ -73,7 +73,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
             Assert.That(_send.ReceivedMessages[0].Args, Is.EqualTo([1]));
         }
 
-        Thread.Sleep((VrcTextboxOutputHandler.INDICATOR_COOLDOWN_S - 1) * 1000);
+        Thread.Sleep((VrcTextboxOutputHandler.PROCESSING_INDICATOR_COOLDOWN_S - 1) * 1000);
 
         // Timeout still
         _handler.SetProcessingIndicator(true);
@@ -105,7 +105,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         _handler.SetProcessingIndicator(true);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(3));
 
-        Thread.Sleep((VrcTextboxOutputHandler.INDICATOR_COOLDOWN_S - 1) * 1000);
+        Thread.Sleep((VrcTextboxOutputHandler.PROCESSING_INDICATOR_COOLDOWN_S - 1) * 1000);
 
         // Can send as clear does not affect cooldown
         _handler.SetProcessingIndicator(true);
@@ -118,7 +118,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
 
         _handler.Clear();
         _handler.SetProcessingIndicator(false);
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_WAIT_MS * 2);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS * 2);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(6)); //Increase by 2 because clear
         using (Assert.EnterMultipleScope())
         {
@@ -126,7 +126,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
             Assert.That(_send.ReceivedMessages[4].Args, Is.EqualTo([0]));
         }
 
-        Thread.Sleep(VrcTextboxOutputHandler.INDICATOR_COOLDOWN_S * 1000 + 125);
+        Thread.Sleep(VrcTextboxOutputHandler.PROCESSING_INDICATOR_COOLDOWN_S * 1000 + 125);
 
         _config.Output_VrcTxt_Do_Indicator = false;
 
@@ -268,7 +268,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         _handler.HandleNotification("456def", string.Empty, otherPrio);
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(shouldOverride ? 2 : 1));
@@ -287,7 +287,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         _handler.HandleNotification("789ghi", string.Empty, otherPrio);
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(2));
         Assert.That(_send.ReceivedMessages[1].Args[0], Does.Contain(shouldOverride || !enabled ? "789ghi" : "456def"));
     }
@@ -301,7 +301,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
 
         _handler.HandleMessage("456def", string.Empty);
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
@@ -312,7 +312,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
     public void AutomaticMessageClearTest(bool enabled)
     {
         _config.Output_VrcTxt_Timeout_UseDynamic = false;
-        _config.Output_VrcTxt_Timeout_StaticMs = VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS;
+        _config.Output_VrcTxt_Timeout_StaticMs = VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS;
 
         _config.Output_VrcTxt_Timeout_AutomaticallyClearMessage = enabled;
 
@@ -320,7 +320,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(enabled ? 2 : 1));
     }
 
@@ -328,7 +328,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
     public void AutomaticNotificationClearTest(bool enabled)
     {
         _config.Output_VrcTxt_Timeout_UseDynamic = false;
-        _config.Output_VrcTxt_Timeout_StaticMs = VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS;
+        _config.Output_VrcTxt_Timeout_StaticMs = VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS;
 
         _config.Output_VrcTxt_Timeout_AutomaticallyClearNotification = enabled;
 
@@ -336,7 +336,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(enabled ? 2 : 1));
     }
 
@@ -354,7 +354,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
         // Clear hits
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(2));
         Assert.That(_send.ReceivedMessages[1].Args[0], Is.Empty);
 
@@ -364,14 +364,14 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(2));
 
         // Message hits
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(3));
     }
 
     [Test]
     public void DynamicTimeoutTest()
     {
-        _config.Output_VrcTxt_Timeout_DynamicMinimumMs = VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + 250;
+        _config.Output_VrcTxt_Timeout_DynamicMinimumMs = VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + 250;
         _config.Output_VrcTxt_Timeout_DynamicPer20CharactersDisplayedMs = _config.Output_VrcTxt_Timeout_DynamicMinimumMs / 2 + 250;
 
         // Timeout should be minimum
@@ -380,7 +380,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
         Thread.Sleep(250);
@@ -403,20 +403,20 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         ClearAndWait();
 
         // Increased minimum timeout
-        _config.Output_VrcTxt_Timeout_DynamicMinimumMs = VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS * 2;
+        _config.Output_VrcTxt_Timeout_DynamicMinimumMs = VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS * 2;
 
         _handler.HandleMessage("123abc", string.Empty);
         _handler.HandleMessage("123abc", string.Empty);
         Thread.Sleep(TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS / 2);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS / 2);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS / 2);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS / 2);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(2));
     }
 
@@ -474,7 +474,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
             Assert.That(_send.ReceivedMessages[0].Args[0], Does.EndWith(_config.Output_VrcTxt_Notification_IndicatorTextEnd));
         }
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Message total length = 20/20 => fits
         message = "12345678901234567890";
@@ -488,7 +488,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
             Assert.That(_send.ReceivedMessages[1].Args[0], Does.EndWith(_config.Output_VrcTxt_Notification_IndicatorTextEnd));
         }
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Message total length = 24/20 => crops
         message = "123456789012345678901234";
@@ -504,7 +504,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
             Assert.That(_send.ReceivedMessages[2].Args[0], Does.EndWith(_config.Output_VrcTxt_Notification_IndicatorTextEnd));
         }
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
         _config.Output_VrcTxt_Notification_IndicatorTextStart = ".";
         _config.Output_VrcTxt_Notification_IndicatorTextEnd = ".";
 
@@ -520,7 +520,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
             Assert.That(_send.ReceivedMessages[3].Args[0], Does.EndWith(_config.Output_VrcTxt_Notification_IndicatorTextEnd));
         }
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         _config.Output_VrcTxt_Send_MaxDisplayedCharacters = 40;
 
@@ -541,7 +541,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
     public void MessageSplittingTest()
     {
         _config.Output_VrcTxt_Timeout_UseDynamic = false;
-        _config.Output_VrcTxt_Timeout_StaticMs = VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS;
+        _config.Output_VrcTxt_Timeout_StaticMs = VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS;
 
         _config.Output_VrcTxt_Send_MaxDisplayedCharacters = 20;
 
@@ -552,7 +552,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(1));
         Assert.That(_send.ReceivedMessages[0].Args[0], Is.EqualTo(message));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Message barely fits
         message = "12345678901234567890";
@@ -561,7 +561,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(2));
         Assert.That(_send.ReceivedMessages[1].Args[0], Is.EqualTo(message));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Message should be split by last space
         message = "123456 8901234567 89012";
@@ -570,11 +570,11 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(3));
         Assert.That(_send.ReceivedMessages[2].Args[0], Is.EqualTo("123456 8901234567 ..."));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(4));
         Assert.That(_send.ReceivedMessages[3].Args[0], Is.EqualTo("... 89012"));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Message should be split by last space again but ignore all whitespace
         message = "123456 8901234567       \r\n\t        89012";
@@ -583,11 +583,11 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(5));
         Assert.That(_send.ReceivedMessages[4].Args[0], Is.EqualTo("123456 8901234567 ..."));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(6));
         Assert.That(_send.ReceivedMessages[5].Args[0], Is.EqualTo("... 89012"));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Message can not be split properly
         message = "123456789012345678901234567890 123456";
@@ -596,11 +596,11 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(7));
         Assert.That(_send.ReceivedMessages[6].Args[0], Is.EqualTo("1234567890123456789- ..."));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(8));
         Assert.That(_send.ReceivedMessages[7].Args[0], Is.EqualTo("... 123456"));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
 
         // Short to long word
         message = "12345 7890123456789012345";
@@ -609,11 +609,11 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(9));
         Assert.That(_send.ReceivedMessages[8].Args[0], Is.EqualTo("12345 ..."));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS + TIMEOUT_WAIT_MS_2X);
         Assert.That(_send.ReceivedMessages, Has.Count.EqualTo(10));
         Assert.That(_send.ReceivedMessages[9].Args[0], Is.EqualTo("... 7890123456789012345"));
 
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS);
         _config.Output_VrcTxt_Send_MaxDisplayedCharacters = 40;
 
         // Limit change
@@ -632,7 +632,7 @@ public class VrcTextboxOutputHandlerFunctionTests : TestBase<VrcTextboxOutputHan
     private void ClearAndWait()
     {
         _handler.Clear();
-        Thread.Sleep(VrcTextboxOutputHandler.TIMEOUT_MINIMUM_MS * 2 + TIMEOUT_WAIT_MS_2X);
+        Thread.Sleep(VrcTextboxOutputHandler.BOX_TIMEOUT_MINIMUM_MS * 2 + TIMEOUT_WAIT_MS_2X);
         _send.Clear();
     }
 }
