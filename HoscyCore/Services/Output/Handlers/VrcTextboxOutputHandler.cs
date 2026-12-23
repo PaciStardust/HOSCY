@@ -9,7 +9,6 @@ using Serilog;
 
 namespace HoscyCore.Services.Output.Handlers;
 
-//todo: volatile removal
 [LoadIntoDiContainer(typeof(VrcTextboxOutputHandlerStartInfo))]
 public class VrcTextboxOutputHandlerStartInfo(ConfigModel config) : IOutputHandlerStartInfo
 {

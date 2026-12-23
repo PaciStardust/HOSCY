@@ -211,7 +211,8 @@ public class WhisperRecognitionCore
     #endregion
 
     #region Actual Recognition
-    private volatile RecognitionQueueItem? _processingQueueItem = null;
+    //todo: this needs cleanup for concurrency, might be better to fix alongside the final id fix?
+    private RecognitionQueueItem? _processingQueueItem = null;
     private CancellationTokenSource _currentCts = new();
     private async Task RunRecognitionAsync(CancellationToken ct, Action<WhisperIpcRecognition> callback)
     {
