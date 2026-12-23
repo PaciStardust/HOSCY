@@ -95,14 +95,16 @@ public class VrcTextboxOutputHandler(ILogger logger, ConfigModel config, IOscSen
         _logger.Debug("Stopping processing loop...");
         _s_cts?.Cancel();
 
-        return LaunchUtils.SafelyWaitForTaskWithTimeoutAndReturnException(_m_workerTask, BOX_LOOP_TICK_RATE_MS * 10,
+        var res = LaunchUtils.SafelyWaitForTaskWithTimeoutAndReturnException(_m_workerTask, BOX_LOOP_TICK_RATE_MS * 10,
             new StartStopServiceException("Message handling loop failed to stop within time limit"), _logger);
+        return res;
     }
     protected override void DisposeCleanup()
     {
         _s_cts?.Dispose();
         _s_cts = null;
         _m_workerTask = null;
+        //todo: cleanup
     }
 
     protected override bool IsStarted()
@@ -446,49 +448,3 @@ public class VrcTextboxOutputHandler(ILogger logger, ConfigModel config, IOscSen
     }
     #endregion
 }
-
-/*
-- Queue of Messages
-- One notification
-
-Clear: Wipes Queue, Notificatios (and history), marks clear needed, resets intended timeout
-
-LOOP:
-
-If minimum timeout has not passed, pass
-
-If a clear has been requested, apply internal variables needed for clear
-
-else if messages:
-    check for timeout bypass or passed intended timeout
-    log bypass
-    dequeue text
-    set variables for text
-
-else if notification:
-    do bypass checks, special clear?
-    if bypass or intended timeout, perform similar logic to sending
-
-if we have a clear and no send:
-    send clear
-    reset pending
-    clear timeouts`
-
-if send needed:
-    send message, 
-    set timeout, 
-    log
-    set timeouts
-
-
-what needs to be sent:
-    full clear request
-    message requests
-    notification requests
-
-
-Outer Layer Simply Queues Events:
-- Queue is concurrent and gets emptied every 10ms tick:
-- Contains Clear, Message, Notification
-- Gets Handled At Loop Start
-*/

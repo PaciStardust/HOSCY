@@ -1,9 +1,10 @@
 #if LINUX
 
-using System.Diagnostics.CodeAnalysis;
+using System.Collections.Concurrent;
 using HoscyCore.Configuration.Modern;
 using HoscyCore.Services.Core;
 using HoscyCore.Services.Dependency;
+using HoscyCore.Services.Interfacing;
 using HoscyCore.Services.Media.Core;
 using HoscyCore.Utility;
 using Serilog;
@@ -12,7 +13,7 @@ using Tmds.DBus;
 namespace HoscyCore.Services.Media.Backends;
 
 [PrototypeLoadIntoDiContainer(typeof(LinuxMprisMediaBackendStartInfo), Lifetime.Singleton)]
-public class LinuxMprisMediaBackendStartInfo : IMediaBackendStartInfo //todo: Thread safety
+public class LinuxMprisMediaBackendStartInfo : IMediaBackendStartInfo
 {
     public MediaBackendConfigFlags ConfigFlags => MediaBackendConfigFlags.LinuxMpris;
     public string Name => "Linux MPRIS";
@@ -22,123 +23,225 @@ public class LinuxMprisMediaBackendStartInfo : IMediaBackendStartInfo //todo: Th
 }
 
 [PrototypeLoadIntoDiContainer(typeof(LinuxMprisMediaBackend), Lifetime.Transient)]
-public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config) : MediaBackendBase(logger.ForContext<LinuxMprisMediaBackend>())
+public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config, IBackToFrontNotifyService notify) 
+    : MediaBackendBase(logger.ForContext<LinuxMprisMediaBackend>())
 {
-    #region Injected
-    private readonly ConfigModel _config = config;
+    #region Constants
+    private const string MPRIS_ID = "org.mpris.MediaPlayer2.";
     #endregion
 
-    #region Vars
-    private Connection? _connection = null;
+    #region Main Variables
+    private Task? _m_workerTask = null;
+    #endregion
 
-    private EndpointCache? _currentEndpoint = null;
+    #region Shared Variables
+    private readonly ConfigModel _s_config = config;
+    private readonly ConcurrentQueue<MediaCommand> _s_events = new();
+    private volatile bool _s_workerAlive = false;
+    private volatile bool _s_hasDbusEndpoint = false;
+    private (ResMsg?, string[])? _s_dbusEndpointInfos = null;
+    private readonly Lock _s_lockDbusEndpointInfos = new();
+    #endregion
 
-    private Task? _refreshTask = null;
-    private volatile bool _stopRefreshTask = false;
+    #region Loop Variables
+    private Connection? _l_dbusConnection = null; // Init during start / stop
+    private EndpointCache? _l_dbusEndpoint = null; // Clear during start / stop
+    private readonly IBackToFrontNotifyService _notify = notify;
+    #endregion
+
+    #region Events / Classes For Loop
+    private enum MediaCommand
+    {
+        Play,
+        Pause,
+        PlayPause,
+        Previous,
+        Next
+    }
+
+    private class EndpointCache(string name, IMprisPlayer player, MprisPlayerProperties properties, IDisposable onChanged)
+    {
+        public string Name { get; init; } = name;
+        public IMprisPlayer Player { get; init; } = player;
+        public MprisPlayerProperties Properties { get; set; } = properties;
+        public IDisposable OnChanged = onChanged;
+    }
+    #endregion
+
+    #region Module Info
+    protected override bool IsStarted() => _s_workerAlive && _m_workerTask?.Status == TaskStatus.Running;
+    protected override bool IsProcessing() => IsStarted() && _s_hasDbusEndpoint;
+    protected override bool UseAlreadyStartedProtection => true;
+    public override bool CanGetEndpoints => true;
     #endregion
 
     #region Start / Stop
-    [MemberNotNullWhen(true, nameof(_connection))]
-    protected override bool IsStarted() => _connection is not null;
-
-    [MemberNotNullWhen(true, nameof(_connection))]
-    protected override bool IsProcessing() => IsStarted();
-
     protected override Res StartForService()
     {
-        _endpointInfos = null;
-        _connection = Connection.Session;
+        lock(_s_lockDbusEndpointInfos) _s_dbusEndpointInfos = null;
+        _l_dbusConnection = null;
+        SetEndpoint(null);
 
-        var connectRes = ConnectDbus();
+        var connection = Connection.Session;
+        var connectRes = ConnectDbus(connection);
         if (!connectRes.IsOk) return connectRes;
+        _l_dbusConnection = connection;
+        _l_dbusConnection.StateChanged += OnStateChanged;
 
-        _connection.StateChanged += OnStateChanged;
-
-        _stopRefreshTask = false;
-        _refreshTask = Task.Run(RunRefreshLoop);
+        _s_events.Clear();
+        _s_workerAlive = true;
+        _m_workerTask = Task.Run(RunWorkerLoop);
 
         return ResC.Ok();
     }
 
-    protected override bool UseAlreadyStartedProtection => true;
-
     protected override Res StopForModule()
     {
-        _endpointInfos = null;
-        _connection?.StateChanged -= OnStateChanged;
+        _s_workerAlive = false;
+        var taskRes = LaunchUtils.SafelyWaitForTaskWithTimeoutAndReturnException(_m_workerTask, 250,
+            new StartStopServiceException("Unable to stop worker loop"), _logger);
 
-        _stopRefreshTask = true;
-        return LaunchUtils.SafelyWaitForTaskWithTimeoutAndReturnException(_refreshTask, 100,
-            new StartStopServiceException("Unable to stop refresh loop"), _logger);
+        lock(_s_lockDbusEndpointInfos) _s_dbusEndpointInfos = null;
+        _l_dbusConnection?.StateChanged -= OnStateChanged;
+        _s_events.Clear();
+
+        return taskRes;
     }
+
     protected override void DisposeCleanup()
     {
-        _refreshTask?.Dispose();
-        _refreshTask = null;
+        _m_workerTask?.Dispose();
+        _m_workerTask = null;
 
-        _currentEndpoint?.OnChanged.Dispose();
-        _currentEndpoint = null;
+        SetEndpoint(null);
 
-        _connection = null;
+        _l_dbusConnection?.Dispose();
+        _l_dbusConnection = null;
+
+        _s_dbusEndpointInfos = null;
+        _s_events.Clear();
     }
-    #endregion
 
-    #region Connect
-    private Res ConnectDbus()
+    private Res ConnectDbus(Connection? con)
     {
-        if (_connection is null)
+        if (con is null)
             return ResC.Fail("Unable to establish D-Bus connection, the connection has been disposed");
-
-        return ResC.WrapR(() => _connection.ConnectAsync().AsSync(),
+        return ResC.WrapR(() => con.ConnectAsync().AsSync(),
             "Failed to connect to D-Bus", _logger);
     }
+
+    private void OnStateChanged(object? sender, ConnectionStateChangedEventArgs e)
+    {
+        _logger.Debug("Connection state has changed to {state}", e.State);
+        if (e.DisconnectReason is not null)
+        {
+            _logger.Warning(e.DisconnectReason, "Disconnected with reason");
+        }
+    }
     #endregion
 
-    #region Endpoint Update
-    private const string MPRIS_ID = "org.mpris.MediaPlayer2.";
+    #region Loop
+    private async Task RunWorkerLoop()
+    {
+        _logger.Debug("Starting refresh loop");
+        var lastRefresh = DateTimeOffset.MinValue;
+
+        while (_s_workerAlive)
+        {
+            var taskCount = _s_events.Count;
+
+            if (DateTimeOffset.UtcNow > lastRefresh.AddMilliseconds(_s_config.Media_Mpris_EndpointUpdateIntervalMs)
+                || taskCount > 0)
+            {
+                lastRefresh = DateTimeOffset.UtcNow;
+                (await UpdateCurrentEndpoint())
+                    .IfFail(x => _notify.SendResult("Failed Refreshing MPRIS Endpoint", x));
+            }
+
+            if (taskCount > 0)
+            {
+                await ProcessQueuedEvents();
+            }
+
+            await Task.Delay(10);
+        }
+        
+        _logger.Debug("Stopping refresh loop");
+    }
+
+    private async Task ProcessQueuedEvents()
+    {
+        var consecutive_fails = 0;
+        while (!_s_events.IsEmpty)
+        {
+            if (consecutive_fails >= 5) break;
+            if (!_s_events.TryDequeue(out var pendingEvent))
+            {
+                consecutive_fails++;
+                continue;
+            }
+            consecutive_fails = 0;
+
+            (await (pendingEvent switch
+            {
+                MediaCommand.Play => DoActionAsync(x => x.CanPlay, x => x.PlayAsync(), "play"),
+                MediaCommand.Pause => DoActionAsync(x => x.CanPause, x => x.PauseAsync(), "pause"),
+                MediaCommand.PlayPause => DoActionAsync(x => x.CanControl, x => x.PlayPauseAsync(), "playpause"),
+                MediaCommand.Previous => DoActionAsync(x => x.CanGoPrevious, x => x.PreviousAsync(), "previous"),
+                MediaCommand.Next => DoActionAsync(x => x.CanGoNext, x => x.NextAsync(), "next"),
+                _ => Task.FromResult(ResC.FailLog("Unknown media event received", _logger))
+            }))
+                .IfFail(x => _notify.SendResult("Media Command Failed", x)); 
+        }
+    }
+    #endregion
+
+    #region Endpoints
     public override Res<string[]> GetEndpointNames()
     {
-        var infos = _endpointInfos ?? (ResMsg.Err("MRPIS endpoints unitialized"), []);
-        return infos.Item1 is not null ? ResC.TFail<string[]>(infos.Item1) : ResC.TOk(infos.Item2);
+        lock (_s_lockDbusEndpointInfos)
+        {
+            var infos = _s_dbusEndpointInfos ?? (ResMsg.Err("MRPIS endpoints unitialized"), []);
+            return infos.Item1 is not null ? ResC.TFail<string[]>(infos.Item1) : ResC.TOk(infos.Item2);
+        }
     }
-    private (ResMsg?, string[])? _endpointInfos = null;
 
-    private async Task<Res<string[]>> GetEndpointNamesAsync()
+    private async Task<Res<string[]>> UpdateEndpointInfosAsync()
     {
-        if (!IsProcessing())
+        if (_l_dbusConnection is null)
         {
             var msg = ResMsg.Err("Failed to grab MPRIS endpoints, not connected");
-            _endpointInfos = (msg, []);
+            lock(_s_lockDbusEndpointInfos) _s_dbusEndpointInfos = (msg, []);
             return ResC.TFailLog<string[]>(msg.Message, _logger, lvl: msg.Level);
         }
 
-        var services = await ResC.TWrapRAsync(_connection.ListServicesAsync(), "Failed to grab MPRIS endpoints", _logger);
+        var services = await ResC.TWrapRAsync(_l_dbusConnection.ListServicesAsync(), 
+            "Failed to grab MPRIS endpoints", _logger);
         if (!services.IsOk) {
-            _endpointInfos = (services.Msg, []);
+            lock(_s_lockDbusEndpointInfos) _s_dbusEndpointInfos = (services.Msg, []);
             return services;
         }
 
         var endpoints = services.Value.Where(x => x.StartsWith(MPRIS_ID, StringComparison.OrdinalIgnoreCase)).ToArray();
-        _endpointInfos = (null, endpoints);
+        lock(_s_lockDbusEndpointInfos) _s_dbusEndpointInfos = (null, endpoints);
 
         return ResC.TOk(endpoints);
     }
-    public override bool CanGetEndpoints => true;
 
     private async Task<Res<string>> GetBestEndpointName()
     {
-        var allEndpoints = await GetEndpointNamesAsync();
+        var allEndpoints = await UpdateEndpointInfosAsync();
         if (!allEndpoints.IsOk) return ResC.TFail<string>(allEndpoints.Msg);
 
         var filteredEndpoints = allEndpoints.Value.Where(
-            x => !_config.Media_Mpris_IgnoredEndpoints.Any(y => y.Contains(x, StringComparison.OrdinalIgnoreCase))
+            x => !_s_config.Media_Mpris_IgnoredEndpoints.Any(y => y.Contains(x, StringComparison.OrdinalIgnoreCase))
         ).ToArray();
 
         if (filteredEndpoints.Length == 0)
             return ResC.TOk(string.Empty);
 
         var bestOption = filteredEndpoints.FirstOrDefault(
-            x => _config.Media_Mpris_PreferredEndpoints.Any(y => x.Contains(y, StringComparison.OrdinalIgnoreCase))
+            x => _s_config.Media_Mpris_PreferredEndpoints.Any(y => x.Contains(y, StringComparison.OrdinalIgnoreCase))
         );
 
         return ResC.TOk(string.IsNullOrWhiteSpace(bestOption) ? filteredEndpoints[0] : bestOption);
@@ -147,74 +250,90 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config) : MediaB
     private async Task<Res> UpdateCurrentEndpoint()
     {
         var newEndpoint = await GetBestEndpointName();
-        if (!newEndpoint.IsOk) return ResC.Fail(newEndpoint.Msg);
+        if (!newEndpoint.IsOk)
+        {
+            SetEndpoint(null);
+            return ResC.Fail(newEndpoint.Msg);
+        }
 
-        var oldEndpointName = _currentEndpoint?.Name ?? string.Empty;
-        if (oldEndpointName == newEndpoint.Value)
+        var currentEndpointName = _l_dbusEndpoint?.Name ?? string.Empty;
+        if (currentEndpointName == newEndpoint.Value)
             return ResC.Ok();
-
-        _currentEndpoint?.OnChanged.Dispose();
-        _currentEndpoint = null;
 
         if (string.IsNullOrWhiteSpace(newEndpoint.Value))
         {
             _logger.Debug("No valid endpoints found, clearing");
+            SetEndpoint(null);
             return ResC.Ok();
         }
 
         _logger.Debug("Identified new Endpoint ({nameOld}) => ({name}), initializing...",
-            oldEndpointName, newEndpoint.Value);
+            currentEndpointName, newEndpoint.Value);
 
-        var playerRes = ResC.TWrapR(() => _connection!.CreateProxy<IMprisPlayer>(newEndpoint.Value, "/org/mpris/MediaPlayer2"),
-            $"Failed to create Player Proxy for Endpoint \"{_currentEndpoint}\"", _logger);
-        if (!playerRes.IsOk) return ResC.Fail(playerRes.Msg);
+        var newEndpointCache = await CreateNewEndpoint(newEndpoint.Value);
+        if (!newEndpointCache.IsOk)
+        {
+            SetEndpoint(null);
+            return ResC.Fail(newEndpointCache.Msg);
+        }
 
-        var propRes = await ResC.TWrapRAsync(playerRes.Value.GetAllAsync(),
-            $"Failed to get properties for Endpoint \"{_currentEndpoint}\"", _logger);
-        if (!propRes.IsOk) return ResC.Fail(propRes.Msg);
-
-        var onChangeRes = await ResC.TWrapRAsync(playerRes.Value.WatchPropertiesAsync(OnPropertyChange),
-            $"Failed to subscribe to changes for Endpoint \"{_currentEndpoint}\"", _logger);
-        if (!onChangeRes.IsOk) return ResC.Fail(onChangeRes.Msg);
-        
-        _currentEndpoint = new(newEndpoint.Value, playerRes.Value, propRes.Value, onChangeRes.Value);
-        _logger.Debug("Initialized new Endpoint ({oldEndpoint}) => ({name})", oldEndpointName, _currentEndpoint.Name);
+        SetEndpoint(null);
+        SetEndpoint(newEndpointCache.Value);
+        _logger.Debug("Initialized new Endpoint ({oldEndpoint}) => ({name})", currentEndpointName, _l_dbusEndpoint!.Name);
 
         InvokeMediaUpdate(new MediaUpdateInfo()
         {
-            Playing = HandlePropertyChangePlaying(_currentEndpoint.Properties.PlaybackStatus),
-            Track = HandlePropertyChangeMetadata(_currentEndpoint.Properties.Metadata)
+            Playing = HandlePropertyChangePlaying(_l_dbusEndpoint.Properties.PlaybackStatus),
+            Track = HandlePropertyChangeMetadata(_l_dbusEndpoint.Properties.Metadata)
         });
 
         return ResC.Ok();
     }
 
-    private async Task<Res<EndpointCache>?> UpdateAndGetCurrentEndpoint()
+    private async Task<Res<EndpointCache>> CreateNewEndpoint(string newEndpoint)
     {
-        var updateRes = await UpdateCurrentEndpoint();
-        if (!updateRes.IsOk)
-            return ResC.TFail<EndpointCache>(updateRes.Msg);
-        return _currentEndpoint is null ? null : ResC.TOk(_currentEndpoint);
+        var playerRes = ResC.TWrapR(() => _l_dbusConnection!.CreateProxy<IMprisPlayer>(newEndpoint, "/org/mpris/MediaPlayer2"),
+            $"Failed to create Player Proxy for Endpoint \"{newEndpoint}\"", _logger);
+        if (!playerRes.IsOk) return ResC.TFail<EndpointCache>(playerRes.Msg);
+
+        var propRes = await ResC.TWrapRAsync(playerRes.Value.GetAllAsync(),
+            $"Failed to get properties for Endpoint \"{newEndpoint}\"", _logger);
+        if (!propRes.IsOk) return ResC.TFail<EndpointCache>(propRes.Msg);
+
+        var onChangeRes = await ResC.TWrapRAsync(playerRes.Value.WatchPropertiesAsync(OnPropertyChange),
+            $"Failed to subscribe to changes for Endpoint \"{newEndpoint}\"", _logger);
+        if (!onChangeRes.IsOk) return ResC.TFail<EndpointCache>(onChangeRes.Msg);
+
+        return ResC.TOk<EndpointCache>(new(newEndpoint, playerRes.Value, propRes.Value, onChangeRes.Value));
+    }
+
+    private void SetEndpoint(EndpointCache? endpoint)
+    {
+        if (endpoint is null)
+        {
+            _l_dbusEndpoint?.OnChanged.Dispose();
+            _l_dbusEndpoint = null;
+            _s_hasDbusEndpoint = false;
+        } 
+        else
+        {
+            _l_dbusEndpoint = endpoint;
+            _s_hasDbusEndpoint = true;
+        }
     }
     #endregion
 
-    #region Control
+    #region Actions
     private async Task<Res> DoActionAsync(Func<MprisPlayerProperties, bool> check, Func<IMprisPlayer, Task> action, string logAction)
     {
         _logger.Debug("Performing media action {action}", logAction);
-        var endpointRes = await UpdateAndGetCurrentEndpoint();
-        if (endpointRes is null)
+        if (_l_dbusEndpoint is null)
         {
             _logger.Debug("Media action {action} skipped, no endpoint found", logAction);
             return ResC.Ok();
         }
-        if (!endpointRes.IsOk)
-        {
-            _logger.Warning("Media action {action} skipped due to error in loading endpoint: {msg}", logAction, endpointRes.Msg);
-            return ResC.Fail(endpointRes.Msg.WithContext($"Media {logAction.FirstCharToUpper()}"));
-        }
 
-        var res = await ResC.WrapRAsync(DoActionInternalAsync(endpointRes.Value, check, action, logAction),
+        var res = await ResC.WrapRAsync(DoActionInternalAsync(_l_dbusEndpoint, check, action, logAction),
             $"Media action {logAction} failed", _logger, ResMsgLvl.Warning);
 
         if (res.IsOk)
@@ -236,16 +355,23 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config) : MediaB
         }
     }
 
-    public override async Task<Res> PlayAsync()
-        => await DoActionAsync(x => x.CanPlay, x => x.PlayAsync(), "play");
-    public override async Task<Res> PauseAsync()
-        => await DoActionAsync(x => x.CanPause, x => x.PauseAsync(), "pause");
-    public override async Task<Res> NextAsync()
-        => await DoActionAsync(x => x.CanGoNext, x => x.NextAsync(), "next");
-    public override async Task<Res> PreviousAsync()
-        => await DoActionAsync(x => x.CanGoPrevious, x => x.PreviousAsync(), "play");
-    public override async Task<Res> PlayPauseAsync()
-        => await DoActionAsync(x => x.CanControl, x => x.PlayPauseAsync(), "toggle");
+    private Task<Res> QueueMediaCommand(MediaCommand command)
+    {
+        _logger.Debug("Queueing Media Event {event}", command);
+        _s_events.Enqueue(command);
+        return Task.FromResult(Res.Ok());
+    }
+
+    public override Task<Res> PlayAsync()
+        => QueueMediaCommand(MediaCommand.Play);
+    public override Task<Res> PauseAsync()
+        => QueueMediaCommand(MediaCommand.Pause);
+    public override Task<Res> NextAsync()
+        => QueueMediaCommand(MediaCommand.Next);
+    public override Task<Res> PreviousAsync()
+        => QueueMediaCommand(MediaCommand.Previous);
+    public override Task<Res> PlayPauseAsync()
+        => QueueMediaCommand(MediaCommand.PlayPause);
     #endregion
 
     #region Event Handling
@@ -289,23 +415,23 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config) : MediaB
 
             case "CanGoNext":
                 if (value is bool canNext)
-                    _currentEndpoint?.Properties.CanGoNext = canNext;
+                    _l_dbusEndpoint?.Properties.CanGoNext = canNext;
                 break;
             case "CanGoPrevious":
                 if (value is bool canPrev)
-                    _currentEndpoint?.Properties.CanGoPrevious = canPrev;
+                    _l_dbusEndpoint?.Properties.CanGoPrevious = canPrev;
                 break;
             case "CanPlay":
                 if (value is bool canPlay)
-                    _currentEndpoint?.Properties.CanPlay = canPlay;
+                    _l_dbusEndpoint?.Properties.CanPlay = canPlay;
                 break;
             case "CanPause":
                 if (value is bool canPause)
-                    _currentEndpoint?.Properties.CanPause = canPause;
+                    _l_dbusEndpoint?.Properties.CanPause = canPause;
                 break;
             case "CanControl":
                 if (value is bool canCtl)
-                    _currentEndpoint?.Properties.CanControl = canCtl;
+                    _l_dbusEndpoint?.Properties.CanControl = canCtl;
                 break;
 
             default:
@@ -313,10 +439,10 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config) : MediaB
         }
     }
 
-    private bool HandlePropertyChangePlaying(string playing)
+    private static bool HandlePropertyChangePlaying(string playing)
         => playing.Equals("Playing", StringComparison.OrdinalIgnoreCase);
 
-    private MediaUpdateInfoTrack? HandlePropertyChangeMetadata(IDictionary<string, object> metadata)
+    private static MediaUpdateInfoTrack? HandlePropertyChangeMetadata(IDictionary<string, object> metadata)
     {
         MediaUpdateInfoTrack? track = null;
         foreach(var (key, value) in metadata)
@@ -355,45 +481,6 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config) : MediaB
         }
 
         return track;
-    }
-    #endregion
-
-    #region Refresh
-    private async Task RunRefreshLoop()
-    {
-        _logger.Debug("Starting refresh loop");
-
-        var lastRefresh = DateTimeOffset.MinValue;
-        while(!_stopRefreshTask)
-        {
-            await Task.Delay(10);
-
-            if (DateTimeOffset.UtcNow < lastRefresh.AddMilliseconds(_config.Media_Mpris_EndpointUpdateIntervalMs))
-                continue;
-            
-            await UpdateCurrentEndpoint();
-        }
-
-        _logger.Debug("Stopping refresh loop");
-    }
-
-    private void OnStateChanged(object? sender, ConnectionStateChangedEventArgs e)
-    {
-        _logger.Debug("Connection state has changed to {state}", e.State);
-        if (e.DisconnectReason is not null)
-        {
-            _logger.Warning(e.DisconnectReason, "Disconnected with reason");
-        }
-    }
-    #endregion
-
-    #region Utils
-    private class EndpointCache(string name, IMprisPlayer player, MprisPlayerProperties properties, IDisposable onChanged)
-    {
-        public string Name { get; init; } = name;
-        public IMprisPlayer Player { get; init; } = player;
-        public MprisPlayerProperties Properties { get; set; } = properties;
-        public IDisposable OnChanged = onChanged;
     }
     #endregion
 }
