@@ -84,6 +84,16 @@ public class VrcTextboxOutputHandler(ILogger logger, ConfigModel config, IOscSen
     #region Handler Start / Stop
     protected override Res StartForService()
     {
+        _l_pendingClear = false;
+        _l_pendingMessages.Clear();
+        _l_pendingNotification = null;
+        _l_previousNotificationPriority = null;
+        _l_timeoutUntilIntended = DateTimeOffset.MinValue;
+        _l_timeoutUntilMin = DateTimeOffset.MinValue;
+        _m_processingLastSent = DateTimeOffset.MinValue;
+        _m_processingLastSetState = false;
+        _s_events.Clear();
+
         _s_cts = new CancellationTokenSource();
         _m_workerTask = Task.Run(ProcessingLoop);
         return ResC.Ok();
@@ -97,6 +107,17 @@ public class VrcTextboxOutputHandler(ILogger logger, ConfigModel config, IOscSen
 
         var res = LaunchUtils.SafelyWaitForTaskWithTimeoutAndReturnException(_m_workerTask, BOX_LOOP_TICK_RATE_MS * 10,
             new StartStopServiceException("Message handling loop failed to stop within time limit"), _logger);
+        
+        _l_pendingClear = false;
+        _l_pendingMessages.Clear();
+        _l_pendingNotification = null;
+        _l_previousNotificationPriority = null;
+        _l_timeoutUntilIntended = DateTimeOffset.MinValue;
+        _l_timeoutUntilMin = DateTimeOffset.MinValue;
+        _m_processingLastSent = DateTimeOffset.MinValue;
+        _m_processingLastSetState = false;
+        _s_events.Clear();
+        
         return res;
     }
     protected override void DisposeCleanup()
@@ -104,7 +125,6 @@ public class VrcTextboxOutputHandler(ILogger logger, ConfigModel config, IOscSen
         _s_cts?.Dispose();
         _s_cts = null;
         _m_workerTask = null;
-        //todo: cleanup
     }
 
     protected override bool IsStarted()
