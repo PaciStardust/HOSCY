@@ -577,8 +577,6 @@ public class OutputManagerService
             var now = DateTimeOffset.UtcNow;
             if (now >= indicator_nextUpdate)
             {
-                if (a > 1) Debugger.Break();
-
                 if (!_s_indicatorSources.IsEmpty && !_s_indicatorSources.Any(x => x.Value > now))
                 {
                     _logger.Verbose("No active indicator sources, performing clear");
@@ -833,7 +831,6 @@ public class OutputManagerService
     #endregion
 
     #region Processing Indicator
-    private volatile int a = 0; //todo: remove
     public void SetProcessingIndicator(bool isProcessing, string id)
     {
         if (string.IsNullOrWhiteSpace(id)) return;
