@@ -69,7 +69,7 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config, IBackToF
     #endregion
 
     #region Module Info
-    protected override bool IsStarted() => _s_workerAlive && _m_workerTask?.Status == TaskStatus.Running;
+    protected override bool IsStarted() => _s_workerAlive && !_m_workerTask!.IsCompleted;
     protected override bool IsProcessing() => IsStarted() && _s_hasDbusEndpoint;
     protected override bool UseAlreadyStartedProtection => true;
     public override bool CanGetEndpoints => true;
@@ -148,19 +148,25 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config, IBackToF
 
         while (_s_workerAlive)
         {
+            _logger.Fatal("Awa 1");
             var taskCount = _s_events.Count;
 
             if (DateTimeOffset.UtcNow > lastRefresh.AddMilliseconds(_s_config.Media_Mpris_EndpointUpdateIntervalMs)
                 || taskCount > 0)
             {
+                _logger.Fatal("Awa A");
                 lastRefresh = DateTimeOffset.UtcNow;
                 (await UpdateCurrentEndpoint())
                     .IfFail(x => _notify.SendResult("Failed Refreshing MPRIS Endpoint", x));
+                _logger.Fatal("Awa Ac");
             }
 
+            _logger.Fatal("Awa 2");
             if (taskCount > 0)
             {
+                _logger.Fatal("Awa B");
                 await ProcessQueuedEvents();
+                _logger.Fatal("Awa Bc");
             }
 
             await Task.Delay(10);
@@ -296,7 +302,7 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config, IBackToF
             $"Failed to create Player Proxy for Endpoint \"{newEndpoint}\"", _logger);
         if (!playerRes.IsOk) return ResC.TFail<EndpointCache>(playerRes.Msg);
 
-        var propRes = await ResC.TWrapRAsync(playerRes.Value.GetAllAsync(),
+        var propRes = await ResC.TWrapRAsync(playerRes.Value.GetAllAsync(), //todo: We get a timeout here?
             $"Failed to get properties for Endpoint \"{newEndpoint}\"", _logger);
         if (!propRes.IsOk) return ResC.TFail<EndpointCache>(propRes.Msg);
 

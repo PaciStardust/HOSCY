@@ -1,5 +1,5 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Timers;
 using HoscyCore.Configuration.Modern;
 using HoscyCore.Services.Core;
 using HoscyCore.Services.Dependency;
@@ -14,7 +14,7 @@ namespace HoscyCore.Services.Output.Core;
 public class OutputManagerService
 (
     ILogger logger,
-    IBackToFrontNotifyService notify, 
+    IBackToFrontNotifyService notify,
     ConfigModel config,
 
     IContainerBulkLoader<IOutputPreprocessor> loadPreprocessors,
@@ -23,54 +23,69 @@ public class OutputManagerService
 
     ITranslationManagerService translator
 )
-: StartStopServiceBase(logger.ForContext<OutputManagerService>()), IOutputManagerService
+    : StartStopServiceBase(logger.ForContext<OutputManagerService>()), IOutputManagerService
 {
-    #region Injected Classes
-    private readonly IBackToFrontNotifyService _notify = notify;
-    private readonly ConfigModel _config = config;
-
-    private readonly IContainerBulkLoader<IOutputPreprocessor> _loadPreprocessors = loadPreprocessors;
-    private readonly IContainerBulkLoader<IOutputHandlerStartInfo> _loadHandlerStartInfo = loadHandlerStartInfo;
-    private readonly IContainerBulkLoader<IOutputHandler> _loadOutputHandler = loadOutputHandler;
-
-    private readonly ITranslationManagerService _translator = translator;
+    #region Constants
     #endregion
 
-    #region Operation Variables
-    private readonly List<IOutputPreprocessor> _preprocessors = [];
-    private readonly List<IOutputHandlerStartInfo> _handlerInfos = [];
-    private readonly List<IOutputHandler> _activeHandlers = [];
+    #region Main Variables
+    private readonly IContainerBulkLoader<IOutputPreprocessor> _m_loadPreprocessors = loadPreprocessors;
+    private readonly IContainerBulkLoader<IOutputHandlerStartInfo> _m_loadHandlerStartInfo = loadHandlerStartInfo;
+    private readonly IContainerBulkLoader<IOutputHandler> _m_loadOutputHandler = loadOutputHandler;
 
-    private OutputMessageLoop? _messageLoop;
+    private Task? _m_workerTask = null;
+    #endregion
+
+    #region Shared Variables
+    private readonly ConfigModel _s_config = config;
+    private readonly IBackToFrontNotifyService _s_notify = notify;
+
+    private readonly List<IOutputPreprocessor> _s_preprocessors = [];
+    private readonly List<IOutputHandlerStartInfo> _s_handlerInfos = [];
+    private readonly List<IOutputHandler> _s_activeHandlers = [];
+
+    private readonly ConcurrentQueue<IOutputManagerTask> _s_events = new();
+    private readonly ConcurrentDictionary<string,DateTimeOffset> _s_indicatorSources = [];
+    private volatile bool _s_workerTaskKeepalive = false;
+    private volatile bool _s_stateHandlerChangeOngoing = false;
+    private volatile bool _s_stateWorkOngoing = false;
+
+    private readonly List<ResMsg> _s_refreshExceptions = [];
+    private ResMsg? _s_loopException = null;
+    #endregion
+
+    #region Loop Variables
+    private readonly ITranslationManagerService _l_translator = translator;
     #endregion
 
     #region Events
     public event EventHandler<OutputMessageEventArgs> OnMessage = delegate { };
-    public event EventHandler<OutputNotificationEventArgs> OnNotification = delegate {};
-    public event EventHandler OnClear = delegate {};
-    public event EventHandler<bool> OnProcessingIndicatorSet = delegate {};
+    public event EventHandler<OutputNotificationEventArgs> OnNotification = delegate { };
+    public event EventHandler OnClear = delegate { };
+    public event EventHandler<bool> OnProcessingIndicatorSet = delegate { };
+    #endregion
+
+    #region Loop Data Struct
+    private interface IOutputManagerTask;
+    private record OutputManagerMessageTask(string Contents, string? Source, OutputSettingsFlags Settings) : IOutputManagerTask;
+    private record OutputManagerNotificationTask(string Contents, string? Source, OutputSettingsFlags Settings, OutputNotificationPriority Priority) : IOutputManagerTask;
     #endregion
 
     #region State
     protected override bool IsStarted()
-        => _handlerInfos.Count > 0 && _messageLoop is not null;
+        => _s_handlerInfos.Count > 0 && _m_workerTask is not null;
     protected override bool IsProcessing()
-        => IsStarted() && _activeHandlers.Count > 0 && _messageLoop!.IsRunning;
-
-    private readonly List<ResMsg> _refreshExceptions = [];
-    private ResMsg? _loopException = null;
+        => IsStarted() && !_m_workerTask!.IsCompleted && _s_activeHandlers.Count > 0;
     #endregion
 
-    #region Start/Stop
+    #region Start / Stop
     protected override Res StartForService()
     {
+        DisposeCleanup();
+
         _logger.Debug("Loading available OutputHandlerInfos");
 
-        _handlerInfos.Clear();
-        _preprocessors.Clear();
-        _indicatorSources.Clear();
-
-        var handlerStartInfoResult = _loadHandlerStartInfo.GetInstances();
+        var handlerStartInfoResult = _m_loadHandlerStartInfo.GetInstances();
         if (!handlerStartInfoResult.IsOk) return ResC.Fail(handlerStartInfoResult.Msg);
 
         if (handlerStartInfoResult.Value.Count == 0)
@@ -79,14 +94,12 @@ public class OutputManagerService
             SetFaultLogNotify(msg, title: "Failed to load Handlers", null, _logger);
             return ResC.Ok();
         }
-
-        _handlerInfos.AddRange(handlerStartInfoResult.Value);
+        _s_handlerInfos.AddRange(handlerStartInfoResult.Value);
 
         _logger.Debug("Loading Preprocessors");
-        var preprocessorResult = _loadPreprocessors.GetInstances();
+        var preprocessorResult = _m_loadPreprocessors.GetInstances();
         if (!preprocessorResult.IsOk) return ResC.Fail(preprocessorResult.Msg);
-
-        _preprocessors.AddRange(preprocessorResult.Value.OrderBy(x => x.GetHandlingStage()));
+        _s_preprocessors.AddRange(preprocessorResult.Value.OrderBy(x => x.GetHandlingStage()));
 
         var refreshResult = RefreshHandlers();
         if (!refreshResult.IsOk)
@@ -94,77 +107,79 @@ public class OutputManagerService
             _logger.Warning("Failed to refresh handlers correctly on launch ({result})", refreshResult);
         }
 
-        _indicatorResetTimer ??= CreateIndicatorResetTimer();
-
         _logger.Debug("Loaded {handlerCount} OutputHandlerInfos ({activeCount} active) and {preprocessorCount} OutputPreprocessors",
-            _handlerInfos.Count, _activeHandlers.Count, _preprocessors.Count);
+            _s_handlerInfos.Count, _s_activeHandlers.Count, _s_preprocessors.Count);
 
-        _messageLoop = new(_logger, HandleMessagePostQueue, HandleNotificationPostQueue);
-        _messageLoop.Start();
+        _s_workerTaskKeepalive = true;
+        _m_workerTask = Task.Run(ProcessingLoop);
         return ResC.Ok();
     }
     protected override bool UseAlreadyStartedProtection => true;
 
     protected override Res StopForService()
     {
-        StopIndicatorResetTimer();
+        List<ResMsg> errors = [];
 
-        var activeHandlerCount = _activeHandlers.Count;
+        _logger.Debug("Stopping processing loop");
+        _s_workerTaskKeepalive = false;
+        LaunchUtils.SafelyWaitForTaskWithTimeoutAndReturnException(_m_workerTask, 5_000, //todo: based on max wait config
+            new StartStopServiceException("Processing loop failed to stop within time limit"), _logger)
+            .IfFail(x => errors.Add(x.WithContext("Loop Stop")));
+
+        var activeHandlerCount = _s_activeHandlers.Count;
         _logger.Debug("Shutting down {activeHandlers} Handlers", activeHandlerCount);
 
-        List<string> handlerErrors = [];
-        for (var i = _activeHandlers.Count - 1; i >= 0; i--)
+        for (var i = _s_activeHandlers.Count - 1; i >= 0; i--)
         {
-            var handler = _activeHandlers[i];
-            var res = ShutdownHandler(handler);
-            if (!res.IsOk)
-            {
-                handlerErrors.Add(res.Msg?.WithContext(handler.Name).ToString() ?? $"Unspecified error from handler {handler.Name}");
-            }
+            var handler = _s_activeHandlers[i];
+            ShutdownHandler(handler)
+                .IfFail(x => errors.Add(x.WithContext(handler.Name)));
         }
 
-        var stillActiveHandlers = _activeHandlers.Where(x => x.GetCurrentStatus() != ServiceStatus.Stopped).ToArray();
+        var stillActiveHandlers = _s_activeHandlers.Where(x => x.GetCurrentStatus() != ServiceStatus.Stopped).ToArray();
         if (stillActiveHandlers.Length > 0)
         {
             var notStoppedHandlers = string.Join(", ", stillActiveHandlers.Select(x => x.GetType().FullName));
             var message = $"Following Handlers failed to comply with a shutdown call: {notStoppedHandlers}";
             _logger.Error(message);
-            handlerErrors.Add(message);
-        }
-
-        _messageLoop?.Stop().IfFail(x => handlerErrors.Add(x.WithContext("Handler loop").ToString()));
-
-        if (handlerErrors.Count > 0)
-        {
-            var combined = string.Join("\n", handlerErrors);
-            var message = $"Handlers had the following errors while stopping:\n{combined}";
-            return ResC.FailLog(message, _logger);
+            errors.Add(new(ResMsgLvl.Error, message));
         }
         
         _logger.Debug("Shut down {activeHandlers} Handlers", activeHandlerCount);
         return ResC.Ok();
     }
-    protected override void DisposeCleanup()
+
+    protected override void DisposeCleanup() //todo: not clean, maybe general "clean slate" method should be implemented
     {
-        _activeHandlers.Clear();
-        _handlerInfos.Clear();
-        _preprocessors.Clear();
-        _indicatorSources.Clear();
-        _messageLoop?.Dispose();
+        _s_preprocessors.Clear();
+        _s_activeHandlers.Clear();
+        _s_handlerInfos.Clear();
+        _s_events.Clear();
+        _s_indicatorSources.Clear();
+        _m_workerTask?.Dispose();
+        _m_workerTask = null;
+        _s_workerTaskKeepalive = false;
+        _s_stateWorkOngoing = false;
+        _s_stateHandlerChangeOngoing = false;
+        _s_refreshExceptions.Clear();
+        _s_loopException = null;
     }
     #endregion
 
     #region Handlers => Info
+    // Methods in this region should not worry about concurrency
+    // as these can only run while a refresh is not in effect
+
     public IReadOnlyList<IOutputHandlerStartInfo> GetHandlerInfos(bool activeOnly)
     {
         if (!activeOnly)
-            return _handlerInfos;
+            return _s_handlerInfos;
 
         var returnInfos = new List<IOutputHandlerStartInfo>();
-        foreach(var activeHandler in _activeHandlers)
+        foreach(var activeHandler in _s_activeHandlers)
         {
             var handlerType = activeHandler.GetType();
-            var infoMatch = _handlerInfos.FirstOrDefault(x => x.ModuleType == handlerType);
+            var infoMatch = _s_handlerInfos.FirstOrDefault(x => x.ModuleType == handlerType);
             if (infoMatch is not null)
             {
                 returnInfos.Add(infoMatch);
@@ -274,7 +289,7 @@ public class OutputManagerService
             return startRes;
         }
 
-        _activeHandlers.Add(newHandler);
+        _s_activeHandlers.Add(newHandler);
         _logger.Information("Activated Handler with type \"{handlerType}\"", handlerInfo.ModuleType.FullName);
         return ResC.Ok();
     }
@@ -319,8 +334,9 @@ public class OutputManagerService
     }
     #endregion
 
+
     #region Handlers => Internal Cleanup
-    private void HandleOnModuleStopped(object? sender, EventArgs e)
+    private void HandleOnModuleStopped(object? sender, EventArgs e) //todo: needs to wait until processing is done?
     {
         if (sender is null) return;
         _logger.Warning("HandleOnModuleStopped called for type \"{senderType}\", this should only happen when a shutdown was called unexpectedly",
@@ -333,21 +349,25 @@ public class OutputManagerService
     {
         handler.OnRuntimeError -= HandleOnRuntimeError;
         handler.OnModuleStopped -= HandleOnModuleStopped;
-        _activeHandlers.Remove(handler);
+        _s_activeHandlers.Remove(handler);
     }
     #endregion
 
     #region Handlers => Public Control
     public Res RefreshHandlers()
     {
-        _refreshExceptions.Clear();
+        return WrapHandlerChange(RefreshHandlersInternal);
+    }
+    private Res RefreshHandlersInternal()
+    {
+        _s_refreshExceptions.Clear();
 
         var diagnosticSw = Stopwatch.StartNew();
         _logger.Debug("Refreshing Output Handlers...");
         List<Type> permittedTypes = [];
 
         //Disabling and enabling all handlers
-        foreach(var handlerInfo in _handlerInfos)
+        foreach(var handlerInfo in _s_handlerInfos)
         {
             var match = RetrieveActiveHandlerByType(handlerInfo.ModuleType);
             if (handlerInfo.ShouldBeEnabled())
@@ -373,9 +393,9 @@ public class OutputManagerService
         }
 
         //Find stragglers
-        for (var i = _activeHandlers.Count - 1; i >= 0; i--) // Has to be a for loop to avoid enumeration issues
+        for (var i = _s_activeHandlers.Count - 1; i >= 0; i--) // Has to be a for loop to avoid enumeration issues
         {
-            var handler = _activeHandlers[i];
+            var handler = _s_activeHandlers[i];
             var handlerType  = handler.GetType();
             if (permittedTypes.Contains(handlerType))
             {
@@ -401,15 +421,19 @@ public class OutputManagerService
         return GetRefreshResult();
     }
 
-    public Res RestartHandlers() 
+    public Res RestartHandlers()
     {
-        _refreshExceptions.Clear();
+        return WrapHandlerChange(RestartHandlersInternal);
+    }
+    private Res RestartHandlersInternal() 
+    {
+        _s_refreshExceptions.Clear();
 
-        _logger.Debug("Restarting all {handlerCount} active Handlers...", _activeHandlers.Count);
+        _logger.Debug("Restarting all {handlerCount} active Handlers...", _s_activeHandlers.Count);
         
-        for(var i = _activeHandlers.Count - 1; i > -1; i--)
+        for(var i = _s_activeHandlers.Count - 1; i > -1; i--)
         {
-            var handler = _activeHandlers[i];
+            var handler = _s_activeHandlers[i];
             var res = RestartHandler(handler);
             AddRefreshExceptionIfMessage(res, handler.Name);
             if (handler.GetCurrentStatus() == ServiceStatus.Stopped)
@@ -417,9 +441,26 @@ public class OutputManagerService
                 CleanupAfterHandlerShutdown(handler);
             }
         }
-        _logger.Debug("Finished restarting all {handlerCount} active Handlers", _activeHandlers.Count);
+        _logger.Debug("Finished restarting all {handlerCount} active Handlers", _s_activeHandlers.Count);
 
         return GetRefreshResult();
+    }
+
+    private Res WrapHandlerChange(Func<Res> changeAction)
+    {
+        _s_stateHandlerChangeOngoing = true;
+        
+        var wait = OtherUtils.WaitWhile(() => _s_stateWorkOngoing, 5_000, 10); //todo: set limit
+        if (!wait)
+        {
+            _s_stateHandlerChangeOngoing = false;
+            return ResC.FailLog("Handler change request failed to wait for work to be completed", _logger);
+        }
+
+        var ret =  changeAction();
+
+        _s_stateHandlerChangeOngoing = false;
+        return ret;
     }
     #endregion
 
@@ -428,14 +469,14 @@ public class OutputManagerService
     {
         var handlerType = sender?.GetType();
         _logger.Error("Encountered an error in Handler \"{handlerType}\": {msg}", handlerType?.FullName, msg);
-        _notify.SendResult("Handler error", msg.WithContext($"Error in Handler \"{handlerType?.Name ?? "???"}\""));
+        _s_notify.SendResult("Handler error", msg.WithContext($"Error in Handler \"{handlerType?.Name ?? "???"}\""));
     }
     #endregion
 
     #region Handlers => Utils
     private IOutputHandler? RetrieveActiveHandlerByType(Type handlerType)
     {
-        var activeMatches = _activeHandlers.Where(x => x.GetType() == handlerType).ToArray();
+        var activeMatches = _s_activeHandlers.Where(x => x.GetType() == handlerType).ToArray();
         switch (activeMatches.Length)
         {
             case 0:
@@ -460,7 +501,7 @@ public class OutputManagerService
 
     private Res<IOutputHandler> RetrieveHandlerInstanceForType(Type type)
     {
-        var searchMatch = _loadOutputHandler.GetInstance(type);
+        var searchMatch = _m_loadOutputHandler.GetInstance(type);
         if (!searchMatch.IsOk)
         {
             _logger.Error("Unable to retrieve Handler for type \"{handlerType}\"", type.FullName);
@@ -472,18 +513,18 @@ public class OutputManagerService
     #region Handlers => Output
     private bool IsLoopAvailable(string contents)
     {
-        if (_messageLoop?.IsRunning ?? false)
+        if (!_m_workerTask!.IsCompleted)
         {
-            _loopException = null;
+            _s_loopException = null;
             return true;
         }
 
         var msg = ResC.FailLog($"Failed to send contents \"{contents}\", loop is not running", _logger, lvl: ResMsgLvl.Warning);
-        var notify = _loopException is null;
-        _loopException = msg.Msg;
+        var notify = _s_loopException is null;
+        _s_loopException = msg.Msg;
         if (notify)
         {
-            _notify.SendResult("Failed to send contents", msg.Msg!);
+            _s_notify.SendResult("Failed to send contents", msg.Msg!);
         }
         return false;
     }
@@ -491,44 +532,122 @@ public class OutputManagerService
     public void SendMessage(string contents, string? source, OutputSettingsFlags settings)
     {
         if (string.IsNullOrWhiteSpace(contents) || !IsLoopAvailable(contents)) return;
-        _messageLoop?.AddMessage(contents, source, settings);
+        _s_events.Enqueue(new OutputManagerMessageTask(contents, source, settings));
     }
 
     public void SendNotification(string contents, string? source, OutputNotificationPriority priority, OutputSettingsFlags settings)
     {
         if (string.IsNullOrWhiteSpace(contents) || !IsLoopAvailable(contents)) return;
-        _messageLoop?.AddNotification(contents, source, priority, settings);
+        _s_events.Enqueue(new OutputManagerNotificationTask(contents, source, settings, priority));
     }
 
     public void Clear()
     {
-        _logger.Verbose("Sending {handlerCount} handlers a clear command", _activeHandlers.Count);
-        _messageLoop?.Clear();
+        _logger.Verbose("Sending {handlerCount} handlers a clear command", _s_activeHandlers.Count);
+        _s_events?.Clear();
 
-        var res = DoBulkSafe(_activeHandlers, x => x.Clear(), "Failed to clear");
+        var res = DoBulkSafe(_s_activeHandlers, x => x.Clear(), "Failed to clear");
         OnClear(this, EventArgs.Empty);
         if (!res.IsOk)
         {
             _logger.Warning("Failed to clear ({res})", res);
-            _notify.SendResult("Failed to clear handler", res.Msg);
+            _s_notify.SendResult("Failed to clear handler", res.Msg);
         }
 
-        _indicatorSources.Clear();
-        SetProcessingIndicator(false, string.Empty);
+        _s_indicatorSources.Clear();
+        _s_indicatorSources.AddOrUpdate("CLEAR", DateTimeOffset.MinValue, (_,__) => DateTimeOffset.MinValue); //forces a false send
 
-        _logger.Verbose("Sent {handlerCount} handlers a clear command", _activeHandlers.Count);
+        _logger.Verbose("Sent {handlerCount} handlers a clear command", _s_activeHandlers.Count);
+    }
+    #endregion
+
+    #region Loop Logic
+    private async Task ProcessingLoop()
+    {
+        var indicator_nextUpdate = DateTimeOffset.MinValue;
+        var indicator_disabled = true;
+
+        while (_s_workerTaskKeepalive)
+        {
+            await Task.Delay(10);
+
+            if (_s_stateHandlerChangeOngoing)
+                continue;
+
+            var now = DateTimeOffset.UtcNow;
+            if (now >= indicator_nextUpdate)
+            {
+                if (a > 1) Debugger.Break();
+
+                if (!_s_indicatorSources.IsEmpty && !_s_indicatorSources.Any(x => x.Value > now))
+                {
+                    _logger.Verbose("No active indicator sources, performing clear");
+                    _s_indicatorSources.Clear();
+                }
+                
+                if (!_s_indicatorSources.IsEmpty)
+                {
+                    SendProcessingIndicator(true);
+                    indicator_disabled = false;
+                }
+                else if (!indicator_disabled)
+                {
+                    SendProcessingIndicator(false);
+                    indicator_disabled = true;
+                }
+                indicator_nextUpdate = now.AddMilliseconds(100);
+            }
+
+            if (_s_events.IsEmpty) 
+                continue;
+
+            var consecutive_fails = 0;
+
+            while(!_s_events.IsEmpty)
+            {
+                if (_s_stateHandlerChangeOngoing)
+                    break;
+                
+                if (!_s_events.TryDequeue(out var pendingEvent))
+                {
+                    consecutive_fails++;
+                    continue;
+                }
+                consecutive_fails = 0;
+
+                await ProcessLoopEvent(pendingEvent);
+            }
+        }
     }
     #endregion
 
     #region Handlers => Send Post-Queue
-    public async Task HandleMessagePostQueue(string contents, string source, OutputSettingsFlags settings) //todo: this needs thread safety
+    private async Task ProcessLoopEvent(IOutputManagerTask task)
     {
-        var compatiblePreprocessors = _preprocessors.Where(x => IsPreprocessorCompatible(x, settings)).ToArray();
+        _s_stateWorkOngoing = true;
+        if (task is OutputManagerMessageTask msgTask) 
+        {
+            await HandleMessagePostQueue(msgTask.Contents, msgTask.Source ?? string.Empty, msgTask.Settings);
+        } 
+        else if (task is OutputManagerNotificationTask notTask) 
+        {
+            await HandleNotificationPostQueue(notTask.Contents, notTask.Source ?? string.Empty, notTask.Priority, notTask.Settings);
+        } 
+        else
+        {
+            _s_notify.SendError("Output Manager Task Failed", "Unknown task type received");
+        }
+        _s_stateWorkOngoing = false;
+    }
+
+    public async Task HandleMessagePostQueue(string contents, string source, OutputSettingsFlags settings)
+    {
+        var compatiblePreprocessors = _s_preprocessors.Where(x => IsPreprocessorCompatible(x, settings)).ToArray();
         var preProcessResult = Preprocess(ref contents, compatiblePreprocessors);
 
         if (!preProcessResult.IsOk || string.IsNullOrWhiteSpace(contents) || preProcessResult.Value == OutputPreprocessorResult.ProcessedStop) return;
 
-        var compatibleHandlers = _activeHandlers
+        var compatibleHandlers = _s_activeHandlers
             .Where(x => IsHandlerCompatible(x, settings))
             .ToArray();
         if (compatibleHandlers.Length == 0)
@@ -588,12 +707,12 @@ public class OutputManagerService
 
     public async Task HandleNotificationPostQueue(string contents, string source, OutputNotificationPriority priority, OutputSettingsFlags settings)
     {
-        var compatiblePreprocessors = _preprocessors.Where(x => IsPreprocessorCompatible(x, settings)).ToArray();
+        var compatiblePreprocessors = _s_preprocessors.Where(x => IsPreprocessorCompatible(x, settings)).ToArray();
         var preProcessResult = Preprocess(ref contents, compatiblePreprocessors);
 
         if (!preProcessResult.IsOk || string.IsNullOrWhiteSpace(contents) || preProcessResult.Value == OutputPreprocessorResult.ProcessedStop) return;
 
-        var compatibleHandlers = _activeHandlers
+        var compatibleHandlers = _s_activeHandlers
             .Where(x => IsHandlerCompatible(x, settings))
             .ToArray();
         if (compatibleHandlers.Length == 0)
@@ -622,82 +741,8 @@ public class OutputManagerService
         catch (Exception ex)
         {
             var res =  ResC.FailLog($"Failed handling contents \"{contents}\"", _logger, ex, ResMsgLvl.Warning);
-            _notify.SendResult("Handler error", res.Msg!);
+            _s_notify.SendResult("Handler error", res.Msg!);
         }
-    }
-    #endregion
-
-    #region Handlers => Processing Indicator
-    private System.Timers.Timer? _indicatorResetTimer = null;
-    private readonly HashSet<string> _indicatorSources = [];
-    public void SetProcessingIndicator(bool isProcessing, string id)
-    {
-        if(isProcessing)
-        {
-            if (!string.IsNullOrWhiteSpace(id))
-            {
-                _indicatorSources.Add(id.ToLower());
-            }
-            _indicatorResetTimer?.Start();
-        }
-        else
-        {
-            _indicatorSources.Remove(id.ToLower());
-            if (_indicatorSources.Count > 0)
-            {
-                _logger.Verbose("Skipped sending {handlerCount} handlers command to turn off processing from {id}, still enabled from {enabledIds}",
-                _activeHandlers.Count, isProcessing, id, string.Join(", ", _indicatorSources));
-                return;
-            }
-            _indicatorResetTimer?.Stop();
-        }
-        
-        _logger.Verbose("Sending {handlerCount} handlers command to set processing indicator to {indicatorState} from {id}",
-            _activeHandlers.Count, isProcessing, id);
-
-        var res = DoBulkSafe(_activeHandlers, x => x.SetProcessingIndicator(isProcessing),
-            $"Failed to set processing indicator to {isProcessing} from {id}");
-        OnProcessingIndicatorSet(this, isProcessing);
-        if (!res.IsOk)
-        {
-            _logger.Warning("Failed to set processing indicator to {isProcessing} from {id} ({res})",
-                isProcessing, id, res);
-            _notify.SendResult("Failed to set processing indicator", res.Msg);
-        }
-
-        _logger.Verbose("Sent {handlerCount} handlers command to set processing indicator to {indicatorState} from {id}",
-            _activeHandlers.Count, isProcessing, id);
-    }
-
-    private System.Timers.Timer CreateIndicatorResetTimer()
-    {
-        _logger.Debug("Creating indicator reset timer");
-
-        System.Timers.Timer timer = new()
-        {
-            AutoReset = false,
-            Interval = 5000
-        };
-        timer.Elapsed += OnIndicatorResetTimerElapsed;
-        return timer;
-    }
-
-    private void StopIndicatorResetTimer()
-    {
-        _logger.Debug("Stopping IndicatorResetTimer");
-        if (_indicatorResetTimer is not null)
-        {
-            _indicatorResetTimer.Stop();
-            _indicatorResetTimer.Elapsed -= OnIndicatorResetTimerElapsed;
-            _indicatorResetTimer.Dispose();
-        }
-    }
-
-    private void OnIndicatorResetTimerElapsed(object? sender, ElapsedEventArgs e)
-    {
-        _logger.Verbose("Indicator automatically reset");
-        _indicatorSources.Clear();
-        SetProcessingIndicator(false, string.Empty);
     }
     #endregion
 
@@ -736,7 +781,7 @@ public class OutputManagerService
         catch (Exception ex)
         {
             var msg = ResC.TFailLog<OutputPreprocessorResult>($"Failed to process contents \"{contents}\"", _logger, ex);
-            _notify.SendResult("Preprocessing error", msg.Msg!);
+            _s_notify.SendResult("Preprocessing error", msg.Msg!);
             return msg;
         }
 
@@ -767,10 +812,10 @@ public class OutputManagerService
         {
             _logger.Warning("Attempted translation of message with contents \"{contents}\", but could not find a suitable output or translator", contents);
             translatedText = null;
-            return !_config.Translation_SendUntranslatedIfUnavailable;
+            return !_s_config.Translation_SendUntranslatedIfUnavailable;
         }
 
-        var result = _translator.TryTranslate(contents, out var translation);
+        var result = _l_translator.TryTranslate(contents, out var translation);
         switch (result)
         {
             case TranslationResult.Succeeded:
@@ -787,6 +832,62 @@ public class OutputManagerService
     }
     #endregion
 
+    #region Processing Indicator
+    private volatile int a = 0; //todo: remove
+    public void SetProcessingIndicator(bool isProcessing, string id)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return;
+
+        if(isProcessing)
+        {
+            if (string.IsNullOrWhiteSpace(id))
+                id = "unknown";
+            else 
+                id = id.ToLower();
+            
+            var newTime = DateTimeOffset.UtcNow.AddSeconds(5);
+            _s_indicatorSources.AddOrUpdate(id, newTime, (_, __) => newTime);
+            _logger.Verbose("Refreshed indicator source {id}", id);
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                id = "unknown";
+            } 
+            else
+            {
+                id = id.ToLower();
+                _s_indicatorSources.TryRemove(id, out _);
+                _logger.Verbose("Removed indicator source {id}", id);
+            }
+        }
+    }
+
+    private void SendProcessingIndicator(bool isProcessing)
+    {
+        _s_stateWorkOngoing = true;
+
+        _logger.Verbose("Sending {handlerCount} handlers command to set processing indicator to {indicatorState}",
+            _s_activeHandlers.Count, isProcessing);
+
+        var res = DoBulkSafe(_s_activeHandlers, x => x.SetProcessingIndicator(isProcessing),
+            $"Failed to set processing indicator to {isProcessing}");
+        OnProcessingIndicatorSet(this, isProcessing);
+        if (!res.IsOk)
+        {
+            _logger.Warning("Failed to set processing indicator to {isProcessing} ({res})",
+                isProcessing, res);
+            _s_notify.SendResult("Failed to set processing indicator", res.Msg);
+        }
+
+        _logger.Verbose("Sent {handlerCount} handlers command to set processing indicator to {indicatorState}",
+            _s_activeHandlers.Count, isProcessing);
+            
+        _s_stateWorkOngoing = false;
+    }
+    #endregion
+
     #region Errors
     public override ResMsg? GetErrorMessageIfExists()
     {
@@ -797,11 +898,11 @@ public class OutputManagerService
         {
             msgList.Add(baseException);
         }
-        if (_loopException is not null)
+        if (_s_loopException is not null)
         {
-            msgList.Add(_loopException);
+            msgList.Add(_s_loopException);
         }
-        msgList.AddRange(_refreshExceptions);
+        msgList.AddRange(_s_refreshExceptions);
         msgList.AddRange(GetHandlerExceptions());
 
         return msgList.Count == 0
@@ -813,14 +914,14 @@ public class OutputManagerService
 
     private void AddRefreshExceptionIfMessage(ResBase res, string context)
     {
-        res.IfFail(x => _refreshExceptions.Add(x.WithContext(context)));
+        res.IfFail(x => _s_refreshExceptions.Add(x.WithContext(context)));
     }
 
     private Res GetRefreshResult()
     {
-        if (_refreshExceptions.Count == 0) return ResC.Ok();
+        if (_s_refreshExceptions.Count == 0) return ResC.Ok();
 
-        var result = ResC.FailM(_refreshExceptions);
+        var result = ResC.FailM(_s_refreshExceptions);
         _logger.Warning("Following exceptions popped up during refresh: {result}", result);
         return result;
     }
@@ -828,7 +929,9 @@ public class OutputManagerService
     private List<ResMsg> GetHandlerExceptions()
     {
         var resMsgList = new List<ResMsg>();
-        foreach (var handler in _activeHandlers)
+        if (_s_stateHandlerChangeOngoing) return resMsgList;
+
+        foreach (var handler in _s_activeHandlers)
         {
             var ex = handler.GetErrorMessageIfExists();
             if (ex is not null)

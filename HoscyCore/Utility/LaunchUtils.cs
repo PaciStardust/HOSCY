@@ -185,7 +185,7 @@ public static class LaunchUtils
     {
         try
         {
-            using var timer = CreateTimerToThrowException(exceptionToThrow, msToWaitFor);
+            using var timer = CreateTimerToThrowException(exceptionToThrow, msToWaitFor); //todo: this does NOT work lol
             task?.AsSync();
             timer.Stop();
             return ResC.Ok();

@@ -729,7 +729,8 @@ public class OutputManagerServiceFunctionTests : OutputManagerServiceTestBase<Ou
         _output.OnProcessingIndicatorSet += onIndicator;
         _output.RefreshHandlers().AssertOk();
         
-        _output.SetProcessingIndicator(true, string.Empty);
+        _output.SetProcessingIndicator(true, "Awa");
+        Thread.Sleep(100);
 
         using (Assert.EnterMultipleScope())
         {
@@ -743,7 +744,20 @@ public class OutputManagerServiceFunctionTests : OutputManagerServiceTestBase<Ou
         _infoB.Enabled = false;
         _output.RefreshHandlers().AssertOk();
 
-        _output.SetProcessingIndicator(false, string.Empty);
+        _output.SetProcessingIndicator(false, "Awa");
+        Thread.Sleep(100);
+
+        using (Assert.EnterMultipleScope())
+        {
+            Assert.That(_handlerA.ReceivedIndicatorStates, Has.Count.EqualTo(2));
+            Assert.That(_handlerB.ReceivedIndicatorStates, Has.Count.EqualTo(1));
+            Assert.That(_handlerC.ReceivedIndicatorStates, Is.Empty);
+            Assert.That(lastIndicator, Is.False);
+        }
+        Assert.That(_handlerA.ReceivedIndicatorStates[1], Is.False);
+
+        _output.SetProcessingIndicator(true, string.Empty);
+        Thread.Sleep(100);
 
         using (Assert.EnterMultipleScope())
         {
@@ -764,23 +778,28 @@ public class OutputManagerServiceFunctionTests : OutputManagerServiceTestBase<Ou
         _output.RefreshHandlers().AssertOk();
         
         _output.SetProcessingIndicator(true, "1");
+        Thread.Sleep(100);
 
         Assert.That(_handlerA.ReceivedIndicatorStates, Has.Count.EqualTo(1));
         Assert.That(_handlerA.ReceivedIndicatorStates[0], Is.True);
 
         _output.SetProcessingIndicator(true, "2");
+        Thread.Sleep(100);
 
         Assert.That(_handlerA.ReceivedIndicatorStates, Has.Count.EqualTo(2));
         Assert.That(_handlerA.ReceivedIndicatorStates[1], Is.True);
 
         _output.SetProcessingIndicator(false, "1");
-
-        Assert.That(_handlerA.ReceivedIndicatorStates, Has.Count.EqualTo(2));
-
-        _output.SetProcessingIndicator(false, "2");
+        Thread.Sleep(100);
 
         Assert.That(_handlerA.ReceivedIndicatorStates, Has.Count.EqualTo(3));
-        Assert.That(_handlerA.ReceivedIndicatorStates[2], Is.False);
+        Assert.That(_handlerA.ReceivedIndicatorStates[2], Is.True);
+
+        _output.SetProcessingIndicator(false, "2");
+        Thread.Sleep(100);
+
+        Assert.That(_handlerA.ReceivedIndicatorStates, Has.Count.EqualTo(4));
+        Assert.That(_handlerA.ReceivedIndicatorStates[3], Is.False);
     }
 
     [Test]
