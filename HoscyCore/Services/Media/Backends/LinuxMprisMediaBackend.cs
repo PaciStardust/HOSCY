@@ -148,25 +148,19 @@ public class LinuxMprisMediaBackend(ILogger logger, ConfigModel config, IBackToF
 
         while (_s_workerAlive)
         {
-            _logger.Fatal("Awa 1");
             var taskCount = _s_events.Count;
 
             if (DateTimeOffset.UtcNow > lastRefresh.AddMilliseconds(_s_config.Media_Mpris_EndpointUpdateIntervalMs)
                 || taskCount > 0)
             {
-                _logger.Fatal("Awa A");
                 lastRefresh = DateTimeOffset.UtcNow;
                 (await UpdateCurrentEndpoint())
                     .IfFail(x => _notify.SendResult("Failed Refreshing MPRIS Endpoint", x));
-                _logger.Fatal("Awa Ac");
             }
 
-            _logger.Fatal("Awa 2");
             if (taskCount > 0)
             {
-                _logger.Fatal("Awa B");
                 await ProcessQueuedEvents();
-                _logger.Fatal("Awa Bc");
             }
 
             await Task.Delay(10);
