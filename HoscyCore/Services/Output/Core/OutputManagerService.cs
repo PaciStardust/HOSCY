@@ -45,6 +45,7 @@ public class OutputManagerService
     private readonly List<IOutputHandler> _s_activeHandlers = [];
 
     private readonly ConcurrentQueue<IOutputManagerTask> _s_events = new();
+    private readonly ConcurrentDictionary<string,byte> _s_handlerRemovalPending = new();
     private readonly ConcurrentDictionary<string,DateTimeOffset> _s_indicatorSources = [];
     private volatile bool _s_workerTaskKeepalive = false;
     private volatile bool _s_stateHandlerChangeOngoing = false;
@@ -75,7 +76,7 @@ public class OutputManagerService
     protected override bool IsStarted()
         => _s_handlerInfos.Count > 0 && _m_workerTask is not null;
     protected override bool IsProcessing()
-        => IsStarted() && !_m_workerTask!.IsCompleted && _s_activeHandlers.Count > 0;
+        => IsStarted() && !_m_workerTask!.IsCompleted && GetActiveAndWorkingHandlers().Length > 0;
     #endregion
 
     #region Start / Stop
@@ -153,6 +154,7 @@ public class OutputManagerService
     {
         _s_preprocessors.Clear();
         _s_activeHandlers.Clear();
+        _s_handlerRemovalPending.Clear();
         _s_handlerInfos.Clear();
         _s_events.Clear();
         _s_indicatorSources.Clear();
@@ -176,7 +178,7 @@ public class OutputManagerService
             return _s_handlerInfos;
 
         var returnInfos = new List<IOutputHandlerStartInfo>();
-        foreach(var activeHandler in _s_activeHandlers)
+        foreach(var activeHandler in GetActiveAndWorkingHandlers())
         {
             var handlerType = activeHandler.GetType();
             var infoMatch = _s_handlerInfos.FirstOrDefault(x => x.ModuleType == handlerType);
@@ -289,6 +291,7 @@ public class OutputManagerService
             return startRes;
         }
 
+        _s_handlerRemovalPending.TryRemove(newHandler.Name, out _);
         _s_activeHandlers.Add(newHandler);
         _logger.Information("Activated Handler with type \"{handlerType}\"", handlerInfo.ModuleType.FullName);
         return ResC.Ok();
@@ -336,19 +339,20 @@ public class OutputManagerService
 
 
     #region Handlers => Internal Cleanup
-    private void HandleOnModuleStopped(object? sender, EventArgs e) //todo: needs to wait until processing is done?
+    private void HandleOnModuleStopped(object? sender, EventArgs e)
     {
         if (sender is null) return;
         _logger.Warning("HandleOnModuleStopped called for type \"{senderType}\", this should only happen when a shutdown was called unexpectedly",
             sender.GetType().FullName);
         if (sender is not IOutputHandler handler) return;
-        CleanupAfterHandlerShutdown(handler);
+        _s_handlerRemovalPending.AddOrUpdate(handler.Name, 0, (_, __) => 0);
     }
 
     private void CleanupAfterHandlerShutdown(IOutputHandler handler)
     {
         handler.OnRuntimeError -= HandleOnRuntimeError;
         handler.OnModuleStopped -= HandleOnModuleStopped;
+        _s_handlerRemovalPending.TryRemove(handler.Name, out _); //todo: incorrect use in other places
         _s_activeHandlers.Remove(handler);
     }
     #endregion
@@ -434,6 +438,9 @@ public class OutputManagerService
         for(var i = _s_activeHandlers.Count - 1; i > -1; i--)
         {
             var handler = _s_activeHandlers[i];
+            if (_s_handlerRemovalPending.ContainsKey(handler.Name))
+                continue;
+
             var res = RestartHandler(handler);
             AddRefreshExceptionIfMessage(res, handler.Name);
             if (handler.GetCurrentStatus() == ServiceStatus.Stopped)
@@ -456,6 +463,22 @@ public class OutputManagerService
             _s_stateHandlerChangeOngoing = false;
             return ResC.FailLog("Handler change request failed to wait for work to be completed", _logger);
         }
+
+        if (!_s_handlerRemovalPending.IsEmpty)
+        {
+            foreach(var h in _s_handlerRemovalPending.Keys)
+            {
+                if (!_s_handlerRemovalPending.TryRemove(h, out _)) 
+                    continue;
+
+                _logger.Verbose("Early Post-Shutdown cleanup for handler {h}", h);
+                var handler = _s_activeHandlers.FirstOrDefault(x => x.Name == h);
+                if (handler is not null)
+                {
+                    CleanupAfterHandlerShutdown(handler);
+                }
+            } 
+        } 
 
         var ret =  changeAction();
 
@@ -508,6 +531,9 @@ public class OutputManagerService
         }
         return searchMatch;
     }
+
+    private IOutputHandler[] GetActiveAndWorkingHandlers()
+        => [.. _s_activeHandlers.Where(x => !_s_handlerRemovalPending.ContainsKey(x.Name))];
     #endregion
 
     #region Handlers => Output
@@ -543,10 +569,12 @@ public class OutputManagerService
 
     public void Clear()
     {
-        _logger.Verbose("Sending {handlerCount} handlers a clear command", _s_activeHandlers.Count);
+        var handlers = GetActiveAndWorkingHandlers();
+
+        _logger.Verbose("Sending {handlerCount} handlers a clear command", handlers.Length);
         _s_events?.Clear();
 
-        var res = DoBulkSafe(_s_activeHandlers, x => x.Clear(), "Failed to clear");
+        var res = DoBulkSafe(handlers, x => x.Clear(), "Failed to clear");
         OnClear(this, EventArgs.Empty);
         if (!res.IsOk)
         {
@@ -557,7 +585,7 @@ public class OutputManagerService
         _s_indicatorSources.Clear();
         _s_indicatorSources.AddOrUpdate("CLEAR", DateTimeOffset.MinValue, (_,__) => DateTimeOffset.MinValue); //forces a false send
 
-        _logger.Verbose("Sent {handlerCount} handlers a clear command", _s_activeHandlers.Count);
+        _logger.Verbose("Sent {handlerCount} handlers a clear command", handlers.Length);
     }
     #endregion
 
@@ -645,7 +673,7 @@ public class OutputManagerService
 
         if (!preProcessResult.IsOk || string.IsNullOrWhiteSpace(contents) || preProcessResult.Value == OutputPreprocessorResult.ProcessedStop) return;
 
-        var compatibleHandlers = _s_activeHandlers
+        var compatibleHandlers = GetActiveAndWorkingHandlers()
             .Where(x => IsHandlerCompatible(x, settings))
             .ToArray();
         if (compatibleHandlers.Length == 0)
@@ -710,7 +738,7 @@ public class OutputManagerService
 
         if (!preProcessResult.IsOk || string.IsNullOrWhiteSpace(contents) || preProcessResult.Value == OutputPreprocessorResult.ProcessedStop) return;
 
-        var compatibleHandlers = _s_activeHandlers
+        var compatibleHandlers = GetActiveAndWorkingHandlers()
             .Where(x => IsHandlerCompatible(x, settings))
             .ToArray();
         if (compatibleHandlers.Length == 0)
@@ -864,11 +892,12 @@ public class OutputManagerService
     private void SendProcessingIndicator(bool isProcessing)
     {
         _s_stateWorkOngoing = true;
+        var handlers = GetActiveAndWorkingHandlers();
 
         _logger.Verbose("Sending {handlerCount} handlers command to set processing indicator to {indicatorState}",
-            _s_activeHandlers.Count, isProcessing);
+            handlers.Length, isProcessing);
 
-        var res = DoBulkSafe(_s_activeHandlers, x => x.SetProcessingIndicator(isProcessing),
+        var res = DoBulkSafe(handlers, x => x.SetProcessingIndicator(isProcessing),
             $"Failed to set processing indicator to {isProcessing}");
         OnProcessingIndicatorSet(this, isProcessing);
         if (!res.IsOk)
@@ -879,7 +908,7 @@ public class OutputManagerService
         }
 
         _logger.Verbose("Sent {handlerCount} handlers command to set processing indicator to {indicatorState}",
-            _s_activeHandlers.Count, isProcessing);
+            handlers.Length, isProcessing);
             
         _s_stateWorkOngoing = false;
     }
