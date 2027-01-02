@@ -352,7 +352,7 @@ public class OutputManagerService
     {
         handler.OnRuntimeError -= HandleOnRuntimeError;
         handler.OnModuleStopped -= HandleOnModuleStopped;
-        _s_handlerRemovalPending.TryRemove(handler.Name, out _); //todo: incorrect use in other places
+        _s_handlerRemovalPending.TryRemove(handler.Name, out _);
         _s_activeHandlers.Remove(handler);
     }
     #endregion

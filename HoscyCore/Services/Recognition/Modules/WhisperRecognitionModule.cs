@@ -169,6 +169,10 @@ public class WhisperRecognitionModule(ILogger logger, ConfigModel config, IBackT
             return ResC.TFailLog<string>($"Could not find whisper model in config with name \"{_config.Recognition_Whisper_SelectedModel}\"", _logger);
         }
 
+        var modelPathOk = ResC.TWrapR(() => File.Exists(modelPath), $"Failed to read model path at \"{modelPath}\"", _logger);
+        if (!modelPathOk.IsOk) return ResC.TFail<string>(modelPathOk.Msg);
+        if (!modelPathOk.Value) return ResC.TFailLog<string>($"Unable to find model file at \"{modelPath}\"", _logger);
+
         var args = new WhisperIpcConfig()
         {
             Input_GraceFramesForIrregularitiesBoundary = (uint)(_config.Recognition_Whisper_Cfg_DetectPauseDurationMs / WhisperIpcConfig.MS_IN_FRAME),

@@ -103,14 +103,21 @@ public class RecognitionComponentFactory(WhisperIpcConfig config)
             factoryOptions.UseGpu = true;
             if (_config.Whisper_GpuId != 0)
             {
+                logger.Debug("Loading whisper with GPU {id}", _config.Whisper_GpuId);
                 factoryOptions.GpuDevice = _config.Whisper_GpuId;
+            } 
+            else
+            {
+                logger.Debug("Loading whisper with GPU", _config.Whisper_GpuId);
             }
         }
         else
         {
+            logger.Debug("Loading whisper without GPU");
             factoryOptions.UseGpu = false;
         }
 
+        logger.Debug("Loading whisper model from path \"{path|\"", _config.Whisper_ModelPath);
         var whisperFactory = WhisperFactory.FromPath(_config.Whisper_ModelPath, factoryOptions);
         var whisperBuilder = whisperFactory.CreateBuilder();
 
