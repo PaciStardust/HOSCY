@@ -21,6 +21,11 @@ public class Program //todo: [FIX] Typing indicator not good, noises, skipped te
         {
             writer.SendNotification("Logic Stopped", ex.Message);
             writer.SendLog(LogEventLevel.Error, $"Logic stopped due to Exception of type {ex.GetType().Name}: {ex.Message}", ex.StackTrace);
+            while (ex.InnerException is not null)
+            {
+                ex = ex.InnerException;
+                writer.SendLog(LogEventLevel.Warning, $"InnerException: {ex.GetType().Name}: {ex.Message}", ex.StackTrace);
+            }
         }
 
         writer.SendLog(LogEventLevel.Information, "App no longer runnning, cleaning up");
@@ -32,6 +37,11 @@ public class Program //todo: [FIX] Typing indicator not good, noises, skipped te
         {
             writer.SendNotification("Cleanup Failed", ex.Message);
             writer.SendLog(LogEventLevel.Error, $"Cleanup failed due to Exception of type {ex.GetType().Name}: {ex.Message}", ex.StackTrace);
+            while (ex.InnerException is not null)
+            {
+                ex = ex.InnerException;
+                writer.SendLog(LogEventLevel.Warning, $"InnerException: {ex.GetType().Name}: {ex.Message}", ex.StackTrace);
+            }
         }
 
         writer.SendLog(LogEventLevel.Information, "App shut down, goodnight!");
